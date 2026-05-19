@@ -1,0 +1,118 @@
+name: Build FFmpeg + GUI (Windows x64)
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch: # Allows manual triggering
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Set up MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            base-devel
+            mingw-w64-x86_64-toolchain
+            mingw-w64-x86_64-nasm
+            mingw-w64-x86_64-gcc
+            git
+            make
+
+      - name: Clone Official FFmpeg Source
+        run: git clone https://github.com/FFmpeg/FFmpeg.git ffmpeg_src
+
+      - name: Compile FFmpeg x64 Static
+        shell: msys2 {0}
+        run: |
+          cd ffmpeg_src
+          # Minimal configuration for faster build. Add encoders/decoders as needed.
+          ./configure --arch=x86_64 --target-os=mingw32 --enable-gpl --disable-shared --enable-static --disable-doc
+          make -j$(nproc)
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install GUI Build Dependencies
+        run: pip install pyinstaller
+
+      - name: Generate GUI Source Code (gui.py)
+        shell: bash
+        run: |
+          cat << 'EOF' > gui.py
+          import tkinter as tk
+          from tkinter import filedialog, messagebox
+          import subprocess
+          import os
+          import sys
+
+          def get_ffmpeg_path():
+              if getattr(sys, 'frozen', False):
+                  base_path = sys._MEIPASS
+              else:
+                  base_path = os.path.dirname(os.path.abspath(__file__))
+              
+              # Look for ffmpeg.exe in the same directory as the GUI executable
+              return os.path.join(os.path.dirname(sys.executable if getattr(sys, 'frozen', False) else __file__), "ffmpeg.exe")
+
+          def select_file():
+              path = filedialog.askopenfilename()
+              if path:
+                  entry_in.delete(0, tk.END)
+                  entry_in.insert(0, path)
+
+          def convert():
+              in_file = entry_in.get()
+              if not in_file:
+                  return messagebox.showerror("Error", "Select an input file")
+              
+              out_file = os.path.splitext(in_file)[0] + "_converted.mp4"
+              ffmpeg_path = get_ffmpeg_path()
+              
+              if not os.path.exists(ffmpeg_path):
+                  return messagebox.showerror("Error", f"Missing {ffmpeg_path}\nMake sure it is in the same folder as this GUI.")
+                  
+              try:
+                  subprocess.run([ffmpeg_path, "-i", in_file, "-y", out_file], check=True)
+                  messagebox.showinfo("Success", f"Saved to:\n{out_file}")
+              except subprocess.CalledProcessError:
+                  messagebox.showerror("Error", "Conversion failed. Check the input file format.")
+
+          root = tk.Tk()
+          root.title("FFmpeg Converter GUI")
+          root.geometry("450x150")
+
+          tk.Label(root, text="Input Media:").pack(pady=5)
+          entry_in = tk.Entry(root, width=60)
+          entry_in.pack()
+
+          frame = tk.Frame(root)
+          frame.pack(pady=10)
+          
+          tk.Button(frame, text="Browse", command=select_file, width=15).pack(side=tk.LEFT, padx=5)
+          tk.Button(frame, text="Convert to MP4", command=convert, width=15).pack(side=tk.LEFT, padx=5)
+
+          root.mainloop()
+          EOF
+
+      - name: Compile GUI Wrapper to EXE
+        run: pyinstaller --onefile --noconsole --name "FFmpeg_GUI" gui.py
+
+      - name: Package Binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release_pkg
+          Copy-Item "ffmpeg_src\ffmpeg.exe" -Destination release_pkg\
+          Copy-Item "dist\FFmpeg_GUI.exe" -Destination release_pkg\
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FFmpeg-Windows-x64-GUI
+          path: release_pkg\*
